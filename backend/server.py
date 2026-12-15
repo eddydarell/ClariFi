@@ -133,6 +133,8 @@ class MomentumRequest(BaseModel):
     entry_percentile: float = Field(0.90, gt=0, le=1)
     retention_percentile: float = Field(0.70, gt=0, le=1)
     target_portfolio_volatility: float = Field(0.12, gt=0, le=2)
+    risk_free_rate: float = Field(0.0, gt=-1, le=1)
+    execution_price: str = Field("open", pattern="^(open|close)$")
 
 
 class StrategyRequest(BaseModel):
@@ -747,6 +749,8 @@ async def momentum_strategy_v1(request: MomentumRequest):
             entry_percentile=request.entry_percentile,
             retention_percentile=request.retention_percentile,
             target_portfolio_volatility=request.target_portfolio_volatility,
+            risk_free_rate=request.risk_free_rate,
+            execution_price=request.execution_price,
         )
         result = engine.momentum_analysis(
             tickers=request.tickers,

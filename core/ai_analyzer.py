@@ -24,6 +24,7 @@ Design goals:
 
 NOTE: This is NOT financial advice. Output is heuristic + LLM text.
 """
+
 from __future__ import annotations
 
 import os
@@ -31,11 +32,16 @@ import re
 import json
 import math
 import textwrap
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import List, Dict, Any, Optional
 
 import pandas as pd
 import numpy as np
+
+try:
+    from core.backtest.engine import ExecutionConfig, run_signal_backtest
+except ImportError:  # pragma: no cover - direct execution from core/
+    from backtest.engine import ExecutionConfig, run_signal_backtest
 
 try:
     import yfinance as yf
@@ -55,6 +61,15 @@ class BacktestResult:
     excess_return_pct: float
     trades: int
     win_rate_pct: float
+    daily_hit_rate_pct: float = 0.0
+    max_drawdown_pct: float = 0.0
+    sharpe: Optional[float] = None
+    sortino: Optional[float] = None
+    commission_bps: float = 10.0
+    slippage_bps: float = 5.0
+    execution_price: str = "next_open"
+    trade_log: List[Dict[str, Any]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
 
     def to_dict(self):
         return asdict(self)
@@ -95,16 +110,19 @@ RESPONSE_SCHEMA = {
                 "required": ["ticker", "recommendation", "rationale", "confidence"],
                 "properties": {
                     "ticker": {"type": "string", "pattern": "^[A-Z]{1,6}$"},
-                    "recommendation": {"type": "string", "enum": ["BUY", "SELL", "HOLD"]},
+                    "recommendation": {
+                        "type": "string",
+                        "enum": ["BUY", "SELL", "HOLD"],
+                    },
                     "rationale": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "maxItems": 3
+                        "maxItems": 3,
                     },
-                    "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]}
-                }
-            }
+                    "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
+                },
+            },
         },
         "overall": {
             "type": "object",
@@ -115,12 +133,15 @@ RESPONSE_SCHEMA = {
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "maxItems": 3
+                    "maxItems": 3,
                 },
-                "market_outlook": {"type": "string", "enum": ["FAVORABLE", "CAUTIOUS", "UNFAVORABLE"]}
-            }
-        }
-    }
+                "market_outlook": {
+                    "type": "string",
+                    "enum": ["FAVORABLE", "CAUTIOUS", "UNFAVORABLE"],
+                },
+            },
+        },
+    },
 }
 
 
@@ -138,8 +159,10 @@ class AIAnalyzer:
         return data
 
     # -------------------------- Metric Computation ------------------------ #
-    def compute_metrics(self, ticker: str, data: pd.DataFrame, period: str) -> TickerAnalysis:
-        closes = data['Close'].dropna().copy()
+    def compute_metrics(
+        self, ticker: str, data: pd.DataFrame, period: str
+    ) -> TickerAnalysis:
+        closes = data["Close"].dropna().copy()
         if closes.empty:
             raise ValueError(f"No closing prices for {ticker}")
 
@@ -155,7 +178,11 @@ class AIAnalyzer:
         # Moving averages
         sma50 = closes.rolling(50).mean()
         sma200 = closes.rolling(200).mean()
-        sma50_vs_200_pct = ((sma50.iloc[-1] / sma200.iloc[-1]) - 1) * 100 if (not np.isnan(sma50.iloc[-1]) and not np.isnan(sma200.iloc[-1])) else float('nan')
+        sma50_vs_200_pct = (
+            ((sma50.iloc[-1] / sma200.iloc[-1]) - 1) * 100
+            if (not np.isnan(sma50.iloc[-1]) and not np.isnan(sma200.iloc[-1]))
+            else float("nan")
+        )
 
         # RSI (14)
         rsi_14 = self._rsi(closes, 14)
@@ -170,7 +197,7 @@ class AIAnalyzer:
         # Simple backtest
         backtest = None
         try:
-            backtest = self._sma_crossover_backtest(closes)
+            backtest = self._sma_crossover_backtest(closes, data=data)
         except Exception:  # pragma: no cover - don't fail entire analysis
             backtest = None
 
@@ -199,31 +226,59 @@ class AIAnalyzer:
         ema_down = down.ewm(com=period - 1, adjust=False).mean()
         rs = ema_up / (ema_down + 1e-9)
         rsi = 100 - (100 / (1 + rs))
-        return float(rsi.iloc[-1]) if not rsi.empty else float('nan')
+        return float(rsi.iloc[-1]) if not rsi.empty else float("nan")
 
-    def _sma_crossover_backtest(self, closes: pd.Series, fast: int = 20, slow: int = 50) -> BacktestResult:
+    def _sma_crossover_backtest(
+        self,
+        closes: pd.Series,
+        data: Optional[pd.DataFrame] = None,
+        fast: int = 20,
+        slow: int = 50,
+        commission_bps: float = 10.0,
+        slippage_bps: float = 5.0,
+    ) -> BacktestResult:
         if len(closes) < slow + 5:
             raise ValueError("Not enough data for backtest")
-        sma_fast = closes.rolling(fast).mean()
-        sma_slow = closes.rolling(slow).mean()
-        signal = (sma_fast > sma_slow).astype(int)
-        # Trade when signal changes
-        position = signal.shift(1).fillna(0)
-        strat_ret = position * closes.pct_change()
-        buy_hold_ret = closes.pct_change()
-        # Performance
-        strategy_cum = (1 + strat_ret.fillna(0)).prod() - 1
-        buy_hold_cum = (1 + buy_hold_ret.fillna(0)).prod() - 1
-        trades = int((signal.diff().abs() == 1).sum())
-        wins = int((strat_ret > 0).sum())
-        total_trading_days = int((~strat_ret.isna()).sum())
-        win_rate = wins / total_trading_days * 100 if total_trading_days else 0
+        clean_closes = pd.to_numeric(closes, errors="coerce").dropna()
+        if len(clean_closes) < slow + 5:
+            raise ValueError("Not enough valid closes for backtest")
+        sma_fast = clean_closes.rolling(fast).mean()
+        sma_slow = clean_closes.rolling(slow).mean()
+        signal = (sma_fast > sma_slow).astype(int).fillna(0)
+
+        prices = pd.DataFrame({"Close": clean_closes})
+        has_open = False
+        if data is not None and "Open" in data.columns:
+            aligned_open = pd.to_numeric(data["Open"], errors="coerce").reindex(
+                clean_closes.index
+            )
+            if aligned_open.notna().any():
+                prices["Open"] = aligned_open
+                has_open = True
+        report = run_signal_backtest(
+            prices,
+            signal,
+            ExecutionConfig(
+                commission_bps=commission_bps,
+                slippage_bps=slippage_bps,
+                execution_price="next_open",
+            ),
+        )
         return BacktestResult(
-            strategy_return_pct=strategy_cum * 100,
-            buy_hold_return_pct=buy_hold_cum * 100,
-            excess_return_pct=(strategy_cum - buy_hold_cum) * 100,
-            trades=trades,
-            win_rate_pct=win_rate,
+            strategy_return_pct=report.strategy_return_pct,
+            buy_hold_return_pct=report.buy_hold_return_pct,
+            excess_return_pct=report.excess_return_pct,
+            trades=report.trades,
+            win_rate_pct=report.win_rate_pct,
+            daily_hit_rate_pct=report.daily_hit_rate_pct,
+            max_drawdown_pct=report.max_drawdown_pct,
+            sharpe=report.sharpe,
+            sortino=report.sortino,
+            commission_bps=commission_bps,
+            slippage_bps=slippage_bps,
+            execution_price="next_open" if has_open else "next_close_fallback",
+            trade_log=[trade.to_dict() for trade in report.trade_log],
+            warnings=list(report.warnings),
         )
 
     def _trend_label(self, closes: pd.Series) -> str:
@@ -264,21 +319,21 @@ class AIAnalyzer:
             "=== OUTPUT FORMAT ===",
             "Respond with ONLY valid JSON matching this exact structure (NOT a schema definition):",
             "IMPORTANT: Return actual DATA, not a schema. Example format:",
-            '{',
+            "{",
             '  "tickers": [',
-            '    {',
+            "    {",
             '      "ticker": "AAPL",',
             '      "recommendation": "BUY",',
             '      "rationale": ["Strong uptrend", "Low risk"],',
             '      "confidence": "HIGH"',
-            '    }',
-            '  ],',
+            "    }",
+            "  ],",
             '  "overall": {',
             '    "stance": "BULLISH",',
             '    "notes": ["Market conditions favorable"],',
             '    "market_outlook": "FAVORABLE"',
-            '  }',
-            '}',
+            "  }",
+            "}",
             "",
             "DO NOT return a JSON schema with 'type', 'properties', 'items'. Return actual ticker data.",
             schema_str,
@@ -291,17 +346,19 @@ class AIAnalyzer:
             "Overall stance: BULLISH (majority BUY), BEARISH (majority SELL), NEUTRAL (majority HOLD)",
             "Market outlook: FAVORABLE (low volatility + positive trends), CAUTIOUS (mixed), UNFAVORABLE (high vol + negative)",
             "",
-            "=== QUANTITATIVE METRICS ==="
+            "=== QUANTITATIVE METRICS ===",
         ]
 
         for a in analyses:
             b = a.backtest
             # Calculate implied Sharpe ratio from daily returns
-            sharpe_approx = (a.avg_daily_return_pct / (a.vol_annualized_pct / math.sqrt(252))) if a.vol_annualized_pct > 0 else 0
-
-            lines.append(
-                f"TICKER: {a.ticker}"
+            sharpe_approx = (
+                (a.avg_daily_return_pct / (a.vol_annualized_pct / math.sqrt(252)))
+                if a.vol_annualized_pct > 0
+                else 0
             )
+
+            lines.append(f"TICKER: {a.ticker}")
             lines.append(
                 f"  Trend: {a.quantitative_trend} | Price: ${a.last_price:.2f}"
             )
@@ -316,21 +373,21 @@ class AIAnalyzer:
             )
             if b:
                 lines.append(
-                    f"  Backtest: Strategy {b.strategy_return_pct:.2f}% vs BuyHold {b.buy_hold_return_pct:.2f}% | Excess {b.excess_return_pct:.2f}% | {b.trades} trades | {b.win_rate_pct:.1f}% win rate"
+                    f"  Backtest (net of {b.commission_bps + b.slippage_bps:.0f} bps per side): Strategy {b.strategy_return_pct:.2f}% vs BuyHold {b.buy_hold_return_pct:.2f}% | Excess {b.excess_return_pct:.2f}% | {b.trades} completed trades | {b.win_rate_pct:.1f}% per-trade win rate | MaxDD {b.max_drawdown_pct:.1f}%"
                 )
             else:
-                lines.append(
-                    f"  Backtest: INSUFFICIENT_DATA"
-                )
+                lines.append(f"  Backtest: INSUFFICIENT_DATA")
             lines.append("")  # Blank line between tickers
 
-        lines.extend([
-            "=== RESPONSE REQUIREMENTS ===",
-            "- Return ONLY the JSON object, no additional text",
-            "- Ensure all required fields are present",
-            "- Use exact enum values specified in schema",
-            "- Keep rationale concise and factual"
-        ])
+        lines.extend(
+            [
+                "=== RESPONSE REQUIREMENTS ===",
+                "- Return ONLY the JSON object, no additional text",
+                "- Ensure all required fields are present",
+                "- Use exact enum values specified in schema",
+                "- Keep rationale concise and factual",
+            ]
+        )
 
         return "\n".join(lines)
 
@@ -353,14 +410,14 @@ class AIAnalyzer:
                             "Never include explanatory text outside the JSON structure. "
                             "Follow the exact schema provided in the user prompt. "
                             "Be precise, factual, and consistent in your analysis."
-                        )
+                        ),
                     },
                     {"role": "user", "content": prompt},
                 ],
                 options={
                     "temperature": 0.1,  # Lower temperature for more consistent responses
                     "top_p": 0.9,
-                    "repeat_penalty": 1.1
+                    "repeat_penalty": 1.1,
                 },
             )
             return resp.get("message", {}).get("content", "")
@@ -373,17 +430,17 @@ class AIAnalyzer:
         cleaned = llm_text.strip()
 
         # Remove any markdown code block markers
-        if cleaned.startswith('```json'):
+        if cleaned.startswith("```json"):
             cleaned = cleaned[7:]
-        if cleaned.startswith('```'):
+        if cleaned.startswith("```"):
             cleaned = cleaned[3:]
-        if cleaned.endswith('```'):
+        if cleaned.endswith("```"):
             cleaned = cleaned[:-3]
         cleaned = cleaned.strip()
 
         # Try to extract JSON
-        json_start = cleaned.find('{')
-        json_end = cleaned.rfind('}') + 1
+        json_start = cleaned.find("{")
+        json_end = cleaned.rfind("}") + 1
 
         parsed_json = None
         validation_errors = []
@@ -408,14 +465,18 @@ class AIAnalyzer:
         if not parsed_json or validation_errors:
             fallback_result = self._fallback_parse(cleaned)
             if validation_errors:
-                fallback_result = self._smart_fallback_parse(cleaned, raw_json if 'raw_json' in locals() else None)
-                validation_errors.append("Used smart fallback parsing due to schema issues")
+                fallback_result = self._smart_fallback_parse(
+                    cleaned, raw_json if "raw_json" in locals() else None
+                )
+                validation_errors.append(
+                    "Used smart fallback parsing due to schema issues"
+                )
             parsed_json = fallback_result
 
         return {
             "raw": llm_text,
             "parsed": parsed_json,
-            "validation_errors": validation_errors
+            "validation_errors": validation_errors,
         }
 
     def _normalize_response_format(self, raw_json: Dict[str, Any]) -> Dict[str, Any]:
@@ -435,16 +496,16 @@ class AIAnalyzer:
                             normalized_tickers.append(item)
 
                     # Extract overall data if present
-                    overall_data = properties.get("overall", {
-                        "stance": "NEUTRAL",
-                        "notes": ["Extracted from malformed schema response"],
-                        "market_outlook": "CAUTIOUS"
-                    })
+                    overall_data = properties.get(
+                        "overall",
+                        {
+                            "stance": "NEUTRAL",
+                            "notes": ["Extracted from malformed schema response"],
+                            "market_outlook": "CAUTIOUS",
+                        },
+                    )
 
-                    return {
-                        "tickers": normalized_tickers,
-                        "overall": overall_data
-                    }
+                    return {"tickers": normalized_tickers, "overall": overall_data}
 
         # Check if it's already in the correct format
         if "tickers" in raw_json and "overall" in raw_json:
@@ -462,18 +523,23 @@ class AIAnalyzer:
                 tickers_data = tickers_prop["items"]
 
         # Extract overall data
-        overall_data = raw_json.get("overall", {
-            "stance": "NEUTRAL",
-            "notes": ["Normalized from non-standard format"],
-            "market_outlook": "CAUTIOUS"
-        })
+        overall_data = raw_json.get(
+            "overall",
+            {
+                "stance": "NEUTRAL",
+                "notes": ["Normalized from non-standard format"],
+                "market_outlook": "CAUTIOUS",
+            },
+        )
 
         return {
             "tickers": tickers_data if isinstance(tickers_data, list) else [],
-            "overall": overall_data
+            "overall": overall_data,
         }
 
-    def _smart_fallback_parse(self, text: str, raw_json: Dict[str, Any] = None) -> Dict[str, Any]:
+    def _smart_fallback_parse(
+        self, text: str, raw_json: Dict[str, Any] = None
+    ) -> Dict[str, Any]:
         """Enhanced fallback parsing that can extract data from malformed JSON."""
         ticker_data = []
 
@@ -486,7 +552,9 @@ class AIAnalyzer:
                 # Check properties.tickers.items
                 if "properties" in raw_json and "tickers" in raw_json["properties"]:
                     tickers_prop = raw_json["properties"]["tickers"]
-                    if "items" in tickers_prop and isinstance(tickers_prop["items"], list):
+                    if "items" in tickers_prop and isinstance(
+                        tickers_prop["items"], list
+                    ):
                         possible_tickers = tickers_prop["items"]
 
                 # Check direct items array
@@ -495,13 +563,19 @@ class AIAnalyzer:
 
                 # Process found ticker data
                 for item in possible_tickers:
-                    if isinstance(item, dict) and "ticker" in item and "recommendation" in item:
+                    if (
+                        isinstance(item, dict)
+                        and "ticker" in item
+                        and "recommendation" in item
+                    ):
                         # Ensure all required fields are present
                         normalized_item = {
                             "ticker": item.get("ticker", "UNKNOWN"),
                             "recommendation": item.get("recommendation", "HOLD"),
-                            "rationale": item.get("rationale", ["No rationale provided"]),
-                            "confidence": item.get("confidence", "MEDIUM")
+                            "rationale": item.get(
+                                "rationale", ["No rationale provided"]
+                            ),
+                            "confidence": item.get("confidence", "MEDIUM"),
                         }
                         ticker_data.append(normalized_item)
 
@@ -515,9 +589,11 @@ class AIAnalyzer:
                         "tickers": ticker_data,
                         "overall": {
                             "stance": overall.get("stance", "NEUTRAL"),
-                            "notes": overall.get("notes", ["Extracted from malformed response"]),
-                            "market_outlook": overall.get("market_outlook", "CAUTIOUS")
-                        }
+                            "notes": overall.get(
+                                "notes", ["Extracted from malformed response"]
+                            ),
+                            "market_outlook": overall.get("market_outlook", "CAUTIOUS"),
+                        },
                     }
             except Exception:
                 pass  # Fall through to regex parsing
@@ -549,7 +625,12 @@ class AIAnalyzer:
                         errors.append(f"Ticker {i} must be an object")
                         continue
 
-                    required_fields = ["ticker", "recommendation", "rationale", "confidence"]
+                    required_fields = [
+                        "ticker",
+                        "recommendation",
+                        "rationale",
+                        "confidence",
+                    ]
                     for field in required_fields:
                         if field not in ticker_obj:
                             errors.append(f"Ticker {i} missing '{field}' field")
@@ -557,12 +638,16 @@ class AIAnalyzer:
                     # Validate recommendation enum
                     if "recommendation" in ticker_obj:
                         if ticker_obj["recommendation"] not in ["BUY", "SELL", "HOLD"]:
-                            errors.append(f"Ticker {i} invalid recommendation: {ticker_obj['recommendation']}")
+                            errors.append(
+                                f"Ticker {i} invalid recommendation: {ticker_obj['recommendation']}"
+                            )
 
                     # Validate confidence enum
                     if "confidence" in ticker_obj:
                         if ticker_obj["confidence"] not in ["HIGH", "MEDIUM", "LOW"]:
-                            errors.append(f"Ticker {i} invalid confidence: {ticker_obj['confidence']}")
+                            errors.append(
+                                f"Ticker {i} invalid confidence: {ticker_obj['confidence']}"
+                            )
 
         # Validate overall object
         if "overall" in data:
@@ -582,8 +667,14 @@ class AIAnalyzer:
 
                 # Validate market_outlook enum
                 if "market_outlook" in overall:
-                    if overall["market_outlook"] not in ["FAVORABLE", "CAUTIOUS", "UNFAVORABLE"]:
-                        errors.append(f"Invalid market outlook: {overall['market_outlook']}")
+                    if overall["market_outlook"] not in [
+                        "FAVORABLE",
+                        "CAUTIOUS",
+                        "UNFAVORABLE",
+                    ]:
+                        errors.append(
+                            f"Invalid market outlook: {overall['market_outlook']}"
+                        )
 
         return errors
 
@@ -595,24 +686,28 @@ class AIAnalyzer:
             if m:
                 ticker_match = re.search(r"([A-Z]{1,6})", line)
                 if ticker_match:
-                    recs.append({
-                        "ticker": ticker_match.group(1),
-                        "recommendation": m.group(1).upper(),
-                        "rationale": [line.strip()],
-                        "confidence": "MEDIUM"  # Default fallback
-                    })
+                    recs.append(
+                        {
+                            "ticker": ticker_match.group(1),
+                            "recommendation": m.group(1).upper(),
+                            "rationale": [line.strip()],
+                            "confidence": "MEDIUM",  # Default fallback
+                        }
+                    )
 
         return {
             "tickers": recs,
             "overall": {
                 "stance": "NEUTRAL",
                 "notes": ["Fallback parsing used due to response format issues"],
-                "market_outlook": "CAUTIOUS"
-            }
+                "market_outlook": "CAUTIOUS",
+            },
         }
 
     # -------------------------- Comprehensive Analysis Integration ------- #
-    def run_comprehensive_analysis(self, tickers: List[str], period: str = "1y") -> Dict[str, Any]:
+    def run_comprehensive_analysis(
+        self, tickers: List[str], period: str = "1y"
+    ) -> Dict[str, Any]:
         """Run comprehensive analysis using available analysis modules."""
         try:
             comprehensive_results = {}
@@ -624,6 +719,7 @@ class AIAnalyzer:
                     # Try to run pattern analysis
                     try:
                         from pattern_analyzer import PatternAnalyzer
+
                         pattern_analyzer = PatternAnalyzer()
                         data = self.fetch_history(ticker, period)
                         patterns = pattern_analyzer.analyze_patterns(data, ticker)
@@ -634,6 +730,7 @@ class AIAnalyzer:
                     # Try to run options analysis
                     try:
                         from options_analyzer import OptionsAnalyzer
+
                         options_analyzer = OptionsAnalyzer()
                         options_data = options_analyzer.analyze_options(ticker)
                         result["options"] = options_data
@@ -643,9 +740,14 @@ class AIAnalyzer:
                     # Try to run seasonal analysis
                     try:
                         from seasonal_analyzer import SeasonalAnalyzer
+
                         seasonal_analyzer = SeasonalAnalyzer()
-                        data = self.fetch_history(ticker, "2y")  # Use longer period for seasonal
-                        seasonal_data = seasonal_analyzer.analyze_seasonal_patterns(data, ticker)
+                        data = self.fetch_history(
+                            ticker, "2y"
+                        )  # Use longer period for seasonal
+                        seasonal_data = seasonal_analyzer.analyze_seasonal_patterns(
+                            data, ticker
+                        )
                         result["seasonal"] = seasonal_data
                     except Exception as e:
                         result["seasonal_error"] = str(e)
@@ -660,7 +762,9 @@ class AIAnalyzer:
         except Exception as e:
             return {"error": f"Failed to run comprehensive analysis: {e}"}
 
-    def extract_comprehensive_recommendations(self, comp_results: Dict[str, Any]) -> Dict[str, str]:
+    def extract_comprehensive_recommendations(
+        self, comp_results: Dict[str, Any]
+    ) -> Dict[str, str]:
         """Extract recommendations from comprehensive analysis results."""
         recommendations = {}
 
@@ -713,7 +817,7 @@ class AIAnalyzer:
                     if iv_percentile > 80:
                         signals["SELL"] += 1  # High IV suggests overpriced
                     elif iv_percentile < 20:
-                        signals["BUY"] += 1   # Low IV suggests underpriced
+                        signals["BUY"] += 1  # Low IV suggests underpriced
 
             # Seasonal analysis signals
             if "seasonal" in result and isinstance(result["seasonal"], dict):
@@ -773,7 +877,9 @@ class AIAnalyzer:
             # Default fallback
             return "HOLD"
 
-    def build_combined_prompt(self, analyses: List[TickerAnalysis], comp_recommendations: Dict[str, str]) -> str:
+    def build_combined_prompt(
+        self, analyses: List[TickerAnalysis], comp_recommendations: Dict[str, str]
+    ) -> str:
         """Build enhanced prompt that includes comprehensive analysis results."""
 
         # Start with the original prompt structure
@@ -802,51 +908,55 @@ class AIAnalyzer:
         for ticker, rec in comp_recommendations.items():
             lines.append(f"TICKER {ticker}: Comprehensive Analysis suggests {rec}")
 
-        lines.extend([
-            "",
-            "=== OUTPUT FORMAT ===",
-            "Respond with ONLY valid JSON matching this exact structure (NOT a schema definition):",
-            "IMPORTANT: Return actual DATA, not a schema. Example format:",
-            '{',
-            '  "tickers": [',
-            '    {',
-            '      "ticker": "AAPL",',
-            '      "recommendation": "BUY",',
-            '      "rationale": ["Strong uptrend", "Low risk", "Comprehensive analysis supports BUY"],',
-            '      "confidence": "HIGH"',
-            '    }',
-            '  ],',
-            '  "overall": {',
-            '    "stance": "BULLISH",',
-            '    "notes": ["Market conditions favorable"],',
-            '    "market_outlook": "FAVORABLE"',
-            '  }',
-            '}',
-            "",
-            "DO NOT return a JSON schema with 'type', 'properties', 'items'. Return actual ticker data.",
-            schema_str,
-            "",
-            "=== DECISION CRITERIA ===",
-            "BUY: Strong uptrend + low drawdown + positive backtest excess returns + RSI < 70 + Comprehensive analysis supports",
-            "SELL: Clear downtrend + high drawdown + negative excess returns + RSI > 30 + Comprehensive analysis supports",
-            "HOLD: Mixed signals, insufficient data, or conflicting analysis results",
-            "",
-            "Overall stance: BULLISH (majority BUY), BEARISH (majority SELL), NEUTRAL (majority HOLD)",
-            "Market outlook: FAVORABLE (low volatility + positive trends), CAUTIOUS (mixed), UNFAVORABLE (high vol + negative)",
-            "",
-            "=== QUANTITATIVE METRICS ==="
-        ])
+        lines.extend(
+            [
+                "",
+                "=== OUTPUT FORMAT ===",
+                "Respond with ONLY valid JSON matching this exact structure (NOT a schema definition):",
+                "IMPORTANT: Return actual DATA, not a schema. Example format:",
+                "{",
+                '  "tickers": [',
+                "    {",
+                '      "ticker": "AAPL",',
+                '      "recommendation": "BUY",',
+                '      "rationale": ["Strong uptrend", "Low risk", "Comprehensive analysis supports BUY"],',
+                '      "confidence": "HIGH"',
+                "    }",
+                "  ],",
+                '  "overall": {',
+                '    "stance": "BULLISH",',
+                '    "notes": ["Market conditions favorable"],',
+                '    "market_outlook": "FAVORABLE"',
+                "  }",
+                "}",
+                "",
+                "DO NOT return a JSON schema with 'type', 'properties', 'items'. Return actual ticker data.",
+                schema_str,
+                "",
+                "=== DECISION CRITERIA ===",
+                "BUY: Strong uptrend + low drawdown + positive backtest excess returns + RSI < 70 + Comprehensive analysis supports",
+                "SELL: Clear downtrend + high drawdown + negative excess returns + RSI > 30 + Comprehensive analysis supports",
+                "HOLD: Mixed signals, insufficient data, or conflicting analysis results",
+                "",
+                "Overall stance: BULLISH (majority BUY), BEARISH (majority SELL), NEUTRAL (majority HOLD)",
+                "Market outlook: FAVORABLE (low volatility + positive trends), CAUTIOUS (mixed), UNFAVORABLE (high vol + negative)",
+                "",
+                "=== QUANTITATIVE METRICS ===",
+            ]
+        )
 
         for a in analyses:
             b = a.backtest
             # Calculate implied Sharpe ratio from daily returns
-            sharpe_approx = (a.avg_daily_return_pct / (a.vol_annualized_pct / math.sqrt(252))) if a.vol_annualized_pct > 0 else 0
+            sharpe_approx = (
+                (a.avg_daily_return_pct / (a.vol_annualized_pct / math.sqrt(252)))
+                if a.vol_annualized_pct > 0
+                else 0
+            )
 
             comp_rec = comp_recommendations.get(a.ticker.upper(), "UNKNOWN")
 
-            lines.append(
-                f"TICKER: {a.ticker} | Comprehensive Rec: {comp_rec}"
-            )
+            lines.append(f"TICKER: {a.ticker} | Comprehensive Rec: {comp_rec}")
             lines.append(
                 f"  Trend: {a.quantitative_trend} | Price: ${a.last_price:.2f}"
             )
@@ -861,26 +971,32 @@ class AIAnalyzer:
             )
             if b:
                 lines.append(
-                    f"  Backtest: Strategy {b.strategy_return_pct:.2f}% vs BuyHold {b.buy_hold_return_pct:.2f}% | Excess {b.excess_return_pct:.2f}% | {b.trades} trades | {b.win_rate_pct:.1f}% win rate"
+                    f"  Backtest (net of {b.commission_bps + b.slippage_bps:.0f} bps per side): Strategy {b.strategy_return_pct:.2f}% vs BuyHold {b.buy_hold_return_pct:.2f}% | Excess {b.excess_return_pct:.2f}% | {b.trades} completed trades | {b.win_rate_pct:.1f}% per-trade win rate | MaxDD {b.max_drawdown_pct:.1f}%"
                 )
             else:
-                lines.append(
-                    f"  Backtest: INSUFFICIENT_DATA"
-                )
+                lines.append(f"  Backtest: INSUFFICIENT_DATA")
             lines.append("")  # Blank line between tickers
 
-        lines.extend([
-            "=== RESPONSE REQUIREMENTS ===",
-            "- Return ONLY the JSON object, no additional text",
-            "- Consider both quantitative metrics AND comprehensive analysis recommendations",
-            "- Use exact enum values specified in schema",
-            "- Keep rationale concise and factual"
-        ])
+        lines.extend(
+            [
+                "=== RESPONSE REQUIREMENTS ===",
+                "- Return ONLY the JSON object, no additional text",
+                "- Consider both quantitative metrics AND comprehensive analysis recommendations",
+                "- Use exact enum values specified in schema",
+                "- Keep rationale concise and factual",
+            ]
+        )
 
         return "\n".join(lines)
 
     # -------------------------- Public API ------------------------------- #
-    def analyze(self, tickers: List[str], period: str = "1y", call_model: bool = True, include_comprehensive: bool = False) -> Dict[str, Any]:
+    def analyze(
+        self,
+        tickers: List[str],
+        period: str = "1y",
+        call_model: bool = True,
+        include_comprehensive: bool = False,
+    ) -> Dict[str, Any]:
         analyses: List[TickerAnalysis] = []
         errors: Dict[str, str] = {}
         comprehensive_results = {}
@@ -890,7 +1006,9 @@ class AIAnalyzer:
         if include_comprehensive:
             print("🔍 Running comprehensive analysis first...")
             comprehensive_results = self.run_comprehensive_analysis(tickers, period)
-            comprehensive_recommendations = self.extract_comprehensive_recommendations(comprehensive_results)
+            comprehensive_recommendations = self.extract_comprehensive_recommendations(
+                comprehensive_results
+            )
             print(f"📋 Comprehensive recommendations: {comprehensive_recommendations}")
 
         # Run quantitative analysis
@@ -924,7 +1042,7 @@ class AIAnalyzer:
                     )
 
             except Exception as e:
-                errors['__llm__'] = str(e)
+                errors["__llm__"] = str(e)
 
         result = {
             "success": len(analyses) > 0,
@@ -944,7 +1062,9 @@ class AIAnalyzer:
 
         return result
 
-    def _apply_combined_recommendations(self, ai_parsed: Dict[str, Any], comp_recommendations: Dict[str, str]) -> Dict[str, Any]:
+    def _apply_combined_recommendations(
+        self, ai_parsed: Dict[str, Any], comp_recommendations: Dict[str, str]
+    ) -> Dict[str, Any]:
         """Apply combination logic to merge AI and comprehensive recommendations."""
         if not ai_parsed or "parsed" not in ai_parsed:
             return {}
@@ -966,7 +1086,9 @@ class AIAnalyzer:
             # Update rationale to reflect combination
             original_rationale = ticker_data.get("rationale", [])
             combined_rationale = list(original_rationale)
-            combined_rationale.append(f"Combined AI ({ai_rec}) + Comprehensive ({comp_rec}) = {final_rec}")
+            combined_rationale.append(
+                f"Combined AI ({ai_rec}) + Comprehensive ({comp_rec}) = {final_rec}"
+            )
 
             # Adjust confidence based on agreement
             if ai_rec == comp_rec:
@@ -976,14 +1098,18 @@ class AIAnalyzer:
             else:
                 confidence = "LOW"
 
-            combined_tickers.append({
-                "ticker": ticker,
-                "recommendation": final_rec,
-                "rationale": combined_rationale[-3:],  # Keep last 3 rationale points
-                "confidence": confidence,
-                "ai_recommendation": ai_rec,
-                "comprehensive_recommendation": comp_rec
-            })
+            combined_tickers.append(
+                {
+                    "ticker": ticker,
+                    "recommendation": final_rec,
+                    "rationale": combined_rationale[
+                        -3:
+                    ],  # Keep last 3 rationale points
+                    "confidence": confidence,
+                    "ai_recommendation": ai_rec,
+                    "comprehensive_recommendation": comp_rec,
+                }
+            )
 
         # Update overall stance based on combined recommendations
         buy_count = sum(1 for t in combined_tickers if t["recommendation"] == "BUY")
@@ -1007,10 +1133,10 @@ class AIAnalyzer:
                 "notes": [
                     f"Combined analysis of {len(combined_tickers)} tickers",
                     f"AI + Comprehensive analysis integration",
-                    f"Final: {buy_count} BUY, {hold_count} HOLD, {sell_count} SELL"
+                    f"Final: {buy_count} BUY, {hold_count} HOLD, {sell_count} SELL",
                 ],
-                "market_outlook": market_outlook
-            }
+                "market_outlook": market_outlook,
+            },
         }
 
 

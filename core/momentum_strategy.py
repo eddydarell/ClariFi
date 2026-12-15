@@ -14,6 +14,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+try:
+    from core.backtest.metrics import performance_metrics
+except ImportError:  # pragma: no cover - direct execution from core/
+    from backtest.metrics import performance_metrics
+
 
 @dataclass(frozen=True)
 class MomentumConfig:
@@ -31,6 +36,8 @@ class MomentumConfig:
     minimum_dollar_volume: float = 10_000_000.0
     one_way_cost_bps: float = 10.0
     benchmark: str = "SPY"
+    risk_free_rate: float = 0.0
+    execution_price: str = "open"
 
     def __post_init__(self) -> None:
         if len(self.lookbacks) != len(self.lookback_weights):
@@ -49,6 +56,10 @@ class MomentumConfig:
             raise ValueError("position limits are invalid")
         if self.one_way_cost_bps < 0:
             raise ValueError("one_way_cost_bps must be non-negative")
+        if self.risk_free_rate <= -1 or not np.isfinite(self.risk_free_rate):
+            raise ValueError("risk_free_rate must be finite and greater than -1")
+        if self.execution_price not in {"open", "close"}:
+            raise ValueError("execution_price must be 'open' or 'close'")
 
 
 @dataclass
@@ -89,6 +100,7 @@ class MomentumBacktestResult:
     rebalances: int
     trades: int
     warnings: List[str] = field(default_factory=list)
+    period_log: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _series(frame: pd.DataFrame) -> pd.Series:
@@ -98,6 +110,29 @@ def _series(frame: pd.DataFrame) -> pd.Series:
     result = pd.to_numeric(frame[column], errors="coerce")
     result.index = pd.to_datetime(result.index)
     return result.sort_index().loc[~result.index.duplicated(keep="last")]
+
+
+def _execution_series(frame: pd.DataFrame, price_field: str) -> Tuple[pd.Series, bool]:
+    """Return a total-return adjusted price series for execution.
+
+    When ``price_field`` is ``"open"`` and an Open column exists, the open is
+    scaled by ``Adj Close / Close`` so splits and dividends are handled the same
+    way as the return series. Falls back to Close and reports the fallback.
+    """
+    if price_field == "open" and "Open" in frame.columns:
+        result = frame.copy()
+        result.index = pd.to_datetime(result.index)
+        result = result.sort_index().loc[~result.index.duplicated(keep="last")]
+        open_prices = pd.to_numeric(result["Open"], errors="coerce")
+        if "Adj Close" in result.columns and "Close" in result.columns:
+            raw_close = pd.to_numeric(result["Close"], errors="coerce")
+            adj_close = pd.to_numeric(result["Adj Close"], errors="coerce")
+            factor = (adj_close / raw_close).replace([np.inf, -np.inf], np.nan)
+            open_prices = open_prices * factor
+        open_prices = open_prices.astype(float)
+        if open_prices.notna().any():
+            return open_prices, True
+    return _series(frame), False
 
 
 def _as_of_frame(frame: pd.DataFrame, as_of: Optional[pd.Timestamp]) -> pd.DataFrame:
@@ -339,67 +374,37 @@ def build_target_portfolio(
     }
 
 
+_METRIC_KEYS = (
+    "cagr_pct",
+    "volatility_pct",
+    "sharpe",
+    "sortino",
+    "alpha_pct",
+    "beta",
+    "tracking_error_pct",
+    "information_ratio",
+    "monthly_hit_rate_pct",
+)
+
+
 def _metrics(
-    strategy_returns: pd.Series, benchmark_returns: pd.Series
+    strategy_returns: pd.Series,
+    benchmark_returns: pd.Series,
+    *,
+    period_years: Optional[float] = None,
+    risk_free_rate: float = 0.0,
 ) -> Dict[str, Optional[float]]:
-    strategy_returns = strategy_returns.dropna()
-    benchmark_returns = benchmark_returns.reindex(strategy_returns.index).fillna(0.0)
-    if strategy_returns.empty:
-        return {
-            key: None
-            for key in (
-                "cagr_pct",
-                "volatility_pct",
-                "sharpe",
-                "sortino",
-                "alpha_pct",
-                "beta",
-                "tracking_error_pct",
-                "information_ratio",
-                "monthly_hit_rate_pct",
-            )
-        }
-    years = max(len(strategy_returns) / 12.0, 1 / 12)
-    cumulative = float((1 + strategy_returns).prod())
-    excess = strategy_returns - benchmark_returns
-    variance = (
-        float(benchmark_returns.var(ddof=1)) if len(benchmark_returns) > 1 else 0.0
+    raw = performance_metrics(
+        strategy_returns,
+        benchmark_returns,
+        periods_per_year=12,
+        risk_free_rate=risk_free_rate,
+        period_years=period_years,
+        hit_rate_key="monthly_hit_rate_pct",
     )
-    beta = (
-        float(strategy_returns.cov(benchmark_returns) / variance)
-        if variance > 0
-        else None
-    )
-    alpha = float(
-        (strategy_returns.mean() - (beta or 0.0) * benchmark_returns.mean()) * 12 * 100
-    )
-    tracking = float(excess.std(ddof=1) * sqrt(12)) if len(excess) > 1 else 0.0
-    return {
-        "cagr_pct": (cumulative ** (1 / years) - 1) * 100,
-        "volatility_pct": float(strategy_returns.std(ddof=1) * sqrt(12) * 100)
-        if len(strategy_returns) > 1
-        else 0.0,
-        "sharpe": float(
-            strategy_returns.mean() / strategy_returns.std(ddof=1) * sqrt(12)
-        )
-        if len(strategy_returns) > 1 and strategy_returns.std(ddof=1)
-        else None,
-        "sortino": float(
-            strategy_returns.mean()
-            / strategy_returns[strategy_returns < 0].std(ddof=1)
-            * sqrt(12)
-        )
-        if len(strategy_returns[strategy_returns < 0]) > 1
-        and strategy_returns[strategy_returns < 0].std(ddof=1)
-        else None,
-        "alpha_pct": alpha,
-        "beta": beta,
-        "tracking_error_pct": tracking * 100,
-        "information_ratio": float(excess.mean() / excess.std(ddof=1) * sqrt(12))
-        if len(excess) > 1 and excess.std(ddof=1)
-        else None,
-        "monthly_hit_rate_pct": float((strategy_returns > 0).mean() * 100),
-    }
+    if strategy_returns.dropna().empty:
+        return {key: None for key in _METRIC_KEYS}
+    return {key: raw.get(key) for key in _METRIC_KEYS}
 
 
 def backtest(
@@ -407,8 +412,22 @@ def backtest(
     benchmark_frame: pd.DataFrame,
     config: MomentumConfig = MomentumConfig(),
 ) -> MomentumBacktestResult:
-    """Run a monthly next-open walk-forward backtest with explicit costs."""
+    """Run a monthly walk-forward backtest with next-open (or next-close) fills.
+
+    Signals are computed from data available at each calendar month-end close.
+    Portfolios are rebalanced at the first benchmark session after that close:
+    open-to-open when ``config.execution_price == "open"`` (default) or
+    close-to-close when set to ``"close"``. One-way costs are charged on
+    target-weight turnover at each rebalance. Missing or stale ticker prices
+    are treated as cash for that period and reported in ``warnings``.
+    """
     benchmark_prices = _series(benchmark_frame).dropna()
+    benchmark_exec, benchmark_uses_open = _execution_series(
+        benchmark_frame, config.execution_price
+    )
+    warnings: List[str] = []
+    if config.execution_price == "open" and not benchmark_uses_open:
+        warnings.append("Benchmark Open column unavailable; using Close prices")
     dates = (
         benchmark_prices.groupby(benchmark_prices.index.to_period("M")).tail(1).index
     )
@@ -416,17 +435,38 @@ def backtest(
     gross_returns: List[float] = []
     benchmark_returns: List[float] = []
     turnover_values: List[float] = []
+    return_dates: List[pd.Timestamp] = []
+    entry_dates: List[pd.Timestamp] = []
+    period_log: List[Dict[str, Any]] = []
     previous: Dict[str, float] = {}
     trades = 0
-    warnings: List[str] = []
-    for signal_date in dates[:-1]:
-        next_dates = benchmark_prices.index[benchmark_prices.index > signal_date]
-        if len(next_dates) == 0:
+
+    def _price_at(series: pd.Series, date: pd.Timestamp) -> float:
+        try:
+            value = series.get(date, np.nan)
+        except Exception:
+            value = np.nan
+        return float(value) if pd.notna(value) else float("nan")
+
+    for i in range(len(dates) - 1):
+        signal_date = dates[i]
+        next_signal_date = dates[i + 1]
+        entry_candidates = benchmark_prices.index[benchmark_prices.index > signal_date]
+        if len(entry_candidates) == 0:
             continue
-        execution_date = next_dates[0]
-        future_dates = benchmark_prices.index[benchmark_prices.index >= execution_date]
-        next_rebalance = dates[dates > signal_date]
-        end_date = next_rebalance[0] if len(next_rebalance) else future_dates[-1]
+        execution_date = entry_candidates[0]
+        exit_candidates = benchmark_prices.index[
+            benchmark_prices.index > next_signal_date
+        ]
+        if len(exit_candidates) == 0:
+            warnings.append(
+                f"Skipping period ending {next_signal_date.date()}: no session after final signal date"
+            )
+            break
+        exit_date = exit_candidates[0]
+        if exit_date <= execution_date:
+            continue
+
         signals = compute_signals(price_frames, as_of=signal_date, config=config)
         target = build_target_portfolio(
             signals, benchmark_frame.loc[:signal_date], previous, config
@@ -442,37 +482,104 @@ def backtest(
             if abs(weights.get(ticker, 0) - previous.get(ticker, 0)) > 1e-10
         )
         period_returns = []
+        asset_returns: Dict[str, float] = {}
         for ticker, weight in weights.items():
-            frame = _as_of_frame(price_frames[ticker], end_date)
-            prices = _series(frame)
-            start = prices[prices.index >= execution_date]
-            finish = prices[prices.index <= end_date]
-            if not start.empty and not finish.empty and float(start.iloc[0]) > 0:
-                period_returns.append(
-                    weight * (float(finish.iloc[-1]) / float(start.iloc[0]) - 1.0)
+            frame = price_frames.get(ticker)
+            if frame is None:
+                warnings.append(f"{ticker}: missing price data; weight held as cash")
+                continue
+            series, used_open = _execution_series(frame, config.execution_price)
+            if config.execution_price == "open" and not used_open:
+                warnings.append(
+                    f"{ticker}: missing Open prices; using Close for execution"
                 )
+            entry_price = _price_at(series, execution_date)
+            if not np.isfinite(entry_price) or entry_price <= 0:
+                warnings.append(
+                    f"{ticker}: missing entry price on {execution_date.date()}; weight held as cash"
+                )
+                continue
+            window = series.loc[
+                (series.index >= execution_date) & (series.index <= exit_date)
+            ].dropna()
+            if window.empty:
+                warnings.append(
+                    f"{ticker}: missing exit price after {execution_date.date()}; weight held as cash"
+                )
+                continue
+            exit_price = float(window.iloc[-1])
+            if window.index[-1] != exit_date:
+                warnings.append(
+                    f"{ticker}: stale exit price {window.index[-1].date()} used for {exit_date.date()}"
+                )
+            if exit_price > 0:
+                asset_return = exit_price / entry_price - 1.0
+                asset_returns[ticker] = float(asset_return)
+                period_returns.append(weight * asset_return)
+
         gross = sum(period_returns)
         net = gross - target["estimated_cost_pct"]
         gross_returns.append(gross)
         portfolio_returns.append(net)
-        bench_start = benchmark_prices[benchmark_prices.index >= execution_date]
-        bench_end = benchmark_prices[benchmark_prices.index <= end_date]
-        if not bench_start.empty and not bench_end.empty:
-            benchmark_returns.append(
-                float(bench_end.iloc[-1]) / float(bench_start.iloc[0]) - 1.0
-            )
+
+        bench_entry = _price_at(benchmark_exec, execution_date)
+        bench_exit = _price_at(benchmark_exec, exit_date)
+        if np.isfinite(bench_entry) and np.isfinite(bench_exit) and bench_entry > 0:
+            benchmark_returns.append(bench_exit / bench_entry - 1.0)
         else:
+            warnings.append(
+                f"Benchmark missing execution price for period {execution_date.date()} to {exit_date.date()}"
+            )
             benchmark_returns.append(0.0)
+        return_dates.append(exit_date)
+        entry_dates.append(execution_date)
+        period_log.append(
+            {
+                "signal_date": str(signal_date.date()),
+                "execution_date": str(execution_date.date()),
+                "exit_date": str(exit_date.date()),
+                "gross_return_pct": float(gross * 100.0),
+                "net_return_pct": float(net * 100.0),
+                "benchmark_return_pct": float(benchmark_returns[-1] * 100.0),
+                "turnover_pct": float(turnover_values[-1] * 100.0),
+                "cost_pct": float(target["estimated_cost_pct"] * 100.0),
+                "weights": {
+                    ticker: float(weight) for ticker, weight in weights.items()
+                },
+                "asset_returns_pct": {
+                    ticker: float(value * 100.0)
+                    for ticker, value in asset_returns.items()
+                },
+            }
+        )
         previous = weights
-    strategy_series = pd.Series(portfolio_returns, dtype=float)
-    benchmark_series = pd.Series(benchmark_returns, dtype=float)
-    metrics = _metrics(strategy_series, benchmark_series)
-    curve = (
-        (1 + strategy_series).cumprod()
-        if not strategy_series.empty
-        else pd.Series(dtype=float)
+
+    strategy_series = pd.Series(
+        portfolio_returns, index=pd.DatetimeIndex(return_dates), dtype=float
     )
-    drawdown = curve / curve.cummax() - 1 if not curve.empty else pd.Series([0.0])
+    benchmark_series = pd.Series(
+        benchmark_returns, index=pd.DatetimeIndex(return_dates), dtype=float
+    )
+    period_years = (
+        max((return_dates[-1] - entry_dates[0]).days / 365.25, 1.0 / 12.0)
+        if return_dates
+        else None
+    )
+    metrics = _metrics(
+        strategy_series,
+        benchmark_series,
+        period_years=period_years,
+        risk_free_rate=config.risk_free_rate,
+    )
+    raw_metrics = performance_metrics(
+        strategy_series,
+        benchmark_series,
+        periods_per_year=12,
+        risk_free_rate=config.risk_free_rate,
+        period_years=period_years,
+        hit_rate_key="monthly_hit_rate_pct",
+    )
+    max_drawdown = float(raw_metrics.get("max_drawdown_pct") or 0.0)
     gross_return = (
         float((1 + pd.Series(gross_returns, dtype=float)).prod() - 1)
         if gross_returns
@@ -481,22 +588,24 @@ def backtest(
     benchmark_return = (
         float((1 + benchmark_series).prod() - 1) if not benchmark_series.empty else 0.0
     )
+    warnings = list(dict.fromkeys(warnings))[:50]
     return MomentumBacktestResult(
         strategy_id="cross_sectional_momentum_12_1_v1",
-        period_start=str(dates[0].date()) if len(dates) else None,
-        period_end=str(dates[-1].date()) if len(dates) else None,
+        period_start=str(entry_dates[0].date()) if entry_dates else None,
+        period_end=str(return_dates[-1].date()) if return_dates else None,
         gross_return_pct=gross_return * 100,
         net_return_pct=float((1 + strategy_series).prod() - 1) * 100
         if not strategy_series.empty
         else 0.0,
         benchmark_return_pct=benchmark_return * 100,
-        max_drawdown_pct=float(drawdown.min() * 100),
+        max_drawdown_pct=max_drawdown,
         average_turnover_pct=float(np.mean(turnover_values) * 100)
         if turnover_values
         else 0.0,
         rebalances=len(portfolio_returns),
         trades=trades,
         warnings=warnings,
+        period_log=period_log,
         **metrics,
     )
 
